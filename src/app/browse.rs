@@ -166,7 +166,7 @@ fn channel_row(
     let (r, play) = row(
         ui,
         &c.name,
-        None,
+        c.live.then_some("live"),
         Some(c.image.as_deref()),
         selected,
         playing == Some(&c.slug),
@@ -175,7 +175,8 @@ fn channel_row(
     if r.clicked() {
         actions.push(Action::Open(c.slug.clone(), c.name.clone()));
     }
-    if play.is_some_and(|p| p.on_hover_text("Play, shuffled").clicked()) {
+    let tip = if c.live { "Tune in" } else { "Play, shuffled" };
+    if play.is_some_and(|p| p.on_hover_text(tip).clicked()) {
         actions.push(Action::PlayChannel(c.slug.clone(), c.name.clone()));
     }
 }
@@ -648,6 +649,7 @@ mod tests {
             created_at: None,
             latest_track_at: None,
             track_count: None,
+            live: false,
         };
         let list = [
             channel("tele", "Teleradio"),

@@ -19,7 +19,11 @@ pub fn app() -> App {
 
 /// The id the widget knows the playing track by: channel and position, so a seek meant for an earlier track can be told apart.
 pub fn track_id(s: &State) -> Option<String> {
-    Some(format!("{}/{}", s.queue.as_deref()?, s.index?))
+    let queue = s.queue.as_deref()?;
+    if s.live {
+        return Some(format!("{queue}/live/{}", s.title));
+    }
+    Some(format!("{queue}/{}", s.index?))
 }
 
 /// What the widget shows for the player's state: the track as title, the channel as artist, its avatar as cover.
@@ -43,8 +47,11 @@ pub fn shown(s: &State, avatar: Option<String>) -> Shown {
         },
         position: Duration::from_secs_f64(s.pos.max(0.0)),
         volume: Some(if s.muted { 0.0 } else { s.volume / 100.0 }),
+        // A broadcast moves on its own: no skipping or seeking it.
         controls: Controls {
-            seek: s.dur.is_some(),
+            seek: s.dur.is_some() && !s.live,
+            next: !s.live,
+            previous: !s.live,
             ..Controls::default()
         },
         track: Some(Track {

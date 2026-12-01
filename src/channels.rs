@@ -20,6 +20,9 @@ pub struct Channel {
     pub created_at: Option<String>,
     pub latest_track_at: Option<String>,
     pub track_count: Option<u32>,
+    /// On air right now; the list of who's live says so, not the channel's row.
+    #[serde(skip)]
+    pub live: bool,
 }
 
 impl Channel {

@@ -8,6 +8,7 @@ mod cache;
 mod channels;
 mod demo;
 mod library;
+mod live;
 mod media;
 mod playback_tools;
 mod player;

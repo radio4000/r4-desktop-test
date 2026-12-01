@@ -129,7 +129,8 @@ pub(super) fn dock(
 
     let next = pos2(rect.right() - side, cy);
     let play = next - vec2(HIT, 0.0);
-    if icon_button(ui, Icon::Next, next, ICON, s.queue.is_some()).clicked() {
+    // A broadcast moves on its own: no skipping or seeking it.
+    if icon_button(ui, Icon::Next, next, ICON, s.queue.is_some() && !s.live).clicked() {
         actions.push(Action::Send(Command::Next));
     }
     play_button(ui, s, play, ICON, actions);
@@ -268,7 +269,7 @@ pub(super) fn now_playing(
     put(ui, g.clone(), x + width - g.size().x, y);
     y += 6.0 * UNIT + big / 2.0;
 
-    let loaded = s.queue.is_some();
+    let loaded = s.queue.is_some() && !s.live;
     let step = (width / 3.0).min(16.0 * UNIT);
     let mid = pos2(area.center().x, y);
     let big_hit = |ui: &mut Ui, icon, c, enabled| {
@@ -395,11 +396,14 @@ fn seek(
     scrub: &mut Option<Scrub>,
     actions: &mut Vec<Action>,
 ) -> (f32, bool) {
-    let r = ui.interact(hit, ui.id().with("seek"), Sense::click_and_drag());
     let dur = s.dur.unwrap_or(0.0);
     if dur <= 0.0 {
         return (0.0, false);
     }
+    if s.live {
+        return ((s.pos / dur).clamp(0.0, 1.0) as f32, false);
+    }
+    let r = ui.interact(hit, ui.id().with("seek"), Sense::click_and_drag());
     if let Some(p) = r.interact_pointer_pos() {
         let frac = ((p.x - hit.left()) / hit.width()).clamp(0.0, 1.0) as f64;
         *scrub = Some(Scrub {

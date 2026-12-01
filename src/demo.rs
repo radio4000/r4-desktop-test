@@ -40,6 +40,7 @@ pub fn from_env() -> Option<Demo> {
         created_at: None,
         latest_track_at: None,
         track_count: None,
+        live: false,
     };
     let oskar = Channel {
         description: Some("The channel of your wet dreams, an ode to perfume — for optimal peace and pleasure, shuffle this radio.".into()),
@@ -73,6 +74,8 @@ pub fn from_env() -> Option<Demo> {
         volume: 70.0,
         muted: false,
         error: None,
+        live: false,
+        held: false,
     };
     Some(Demo {
         channels: vec![
