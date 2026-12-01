@@ -6,6 +6,8 @@ This is a native Radio4000 player for Linux, macOS and Windows.
 
 Pick a channel, play its tracks. Audio goes through libmpv, which resolves YouTube and friends.
 
+Channels broadcasting live from radio4000.com are marked live at the top of the list. Play one to listen along, in step with the broadcaster.
+
 ## Install
 
 Linux and macOS:

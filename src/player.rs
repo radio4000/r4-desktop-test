@@ -76,7 +76,23 @@ pub enum Command {
         pool: Vec<usize>,
         index: usize,
     },
+    /// Play one track of a broadcast from `start` seconds in, in place of the tracklist.
+    Live {
+        channel: String,
+        name: String,
+        url: String,
+        title: String,
+        start: f64,
+        paused: bool,
+    },
+    /// Stop the broadcast's audio and show `title` instead: off air, or a track that can't play.
+    Hold {
+        channel: String,
+        name: String,
+        title: String,
+    },
     Toggle,
+    Pause(bool),
     Next,
     Prev,
     /// To this many seconds into the track.
@@ -107,16 +123,23 @@ pub struct State {
     pub volume: f64,
     pub muted: bool,
     pub error: Option<String>,
+    /// Following a broadcast rather than playing the tracklist.
+    pub live: bool,
+    /// Live with nothing to play: off air, or a track that can't play.
+    pub held: bool,
 }
 
 impl State {
     pub fn loading(&self) -> bool {
-        self.index.is_some() && self.dur.is_none()
+        (self.index.is_some() || self.live) && !self.held && self.dur.is_none()
     }
 
-    /// The channel's name and filter.
+    /// The channel's name and filter, or that it's live.
     pub fn station(&self) -> String {
         match &self.filter {
+            // Held is off air or a track that can't play; the title says which.
+            _ if self.live && !self.held => format!("{} · live", self.channel),
+            _ if self.live => self.channel.clone(),
             Some(filter) => format!("{} · {filter}", self.channel),
             None => self.channel.clone(),
         }
@@ -164,6 +187,7 @@ impl Player {
             let (found_tx, found) = mpsc::channel();
             let mut engine = Engine {
                 mpv,
+                live: None,
                 titles: Vec::new(),
                 pages: Vec::new(),
                 order: Vec::new(),
@@ -187,6 +211,13 @@ impl Player {
                 // Read mpv's events into the log before its queue fills.
                 while let Some(event) = engine.mpv.wait_event(0.0) {
                     log_event(&engine.mpv, &event);
+                    // A broadcast's track that won't load says so, rather than spin.
+                    if event.is_err()
+                        && let Some((title, held @ false)) = &mut engine.live
+                    {
+                        *title = format!("Can't play: {title}");
+                        *held = true;
+                    }
                 }
                 engine.preload();
                 if engine.look() {
@@ -216,6 +247,8 @@ impl Player {
 /// The thread's side: mpv and what it knows about the loaded channel.
 struct Engine {
     mpv: Mpv,
+    /// The broadcast's track title, while following one; held when nothing plays.
+    live: Option<(String, bool)>,
     titles: Vec<String>,
     /// The channel's track at each place in mpv's playlist.
     order: Vec<usize>,
@@ -252,7 +285,11 @@ impl Engine {
                 pool,
                 index,
             } => {
-                if self.state.queue.as_deref() != Some(&queue) || self.state.filter != filter {
+                let was_live = self.live.take().is_some();
+                if was_live
+                    || self.state.queue.as_deref() != Some(&queue)
+                    || self.state.filter != filter
+                {
                     let _ = mpv.command("playlist-clear", &[]);
                     let _ = mpv.command("stop", &[]);
                     self.preload.playlist += 1;
@@ -277,8 +314,39 @@ impl Engine {
                 let _ = mpv.command("playlist-play-index", &[&at.to_string()]);
                 let _ = mpv.set_property("pause", false);
             }
+            Command::Live {
+                channel,
+                name,
+                url,
+                title,
+                start,
+                paused,
+            } => {
+                self.clear();
+                let start = format!("start={start:.1}");
+                let _ = self
+                    .mpv
+                    .command("loadfile", &[&url, "replace", "-1", &start]);
+                let _ = self.mpv.set_property("pause", paused);
+                self.live = Some((title, false));
+                (self.state.queue, self.state.filter, self.state.channel) =
+                    (Some(channel), None, name);
+            }
+            Command::Hold {
+                channel,
+                name,
+                title,
+            } => {
+                self.clear();
+                self.live = Some((title, true));
+                (self.state.queue, self.state.filter, self.state.channel) =
+                    (Some(channel), None, name);
+            }
             Command::Toggle => {
                 let _ = mpv.command("cycle", &["pause"]);
+            }
+            Command::Pause(paused) => {
+                let _ = mpv.set_property("pause", paused);
             }
             Command::Next => {
                 let _ = mpv.command("playlist-next", &[]);
@@ -308,6 +376,18 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Empties mpv and forgets the tracklist, for a broadcast's own tracks.
+    fn clear(&mut self) {
+        let _ = self.mpv.command("playlist-clear", &[]);
+        let _ = self.mpv.command("stop", &[]);
+        self.preload.playlist += 1;
+        self.preload.tried.clear();
+        self.preload.streams.clear();
+        self.order.clear();
+        self.pages.clear();
+        self.titles.clear();
     }
 
     /// Looks up the streams of the next [`PRELOAD`] tracks in playlist order, and swaps in each one found.
@@ -384,6 +464,15 @@ impl Engine {
         s.paused = mpv.get_property("pause").unwrap_or(false);
         s.pos = mpv.get_property("time-pos").unwrap_or(0.0);
         s.dur = mpv.get_property("duration").ok();
+        s.live = self.live.is_some();
+        s.held = false;
+        if let Some((title, held)) = &self.live {
+            s.title = title.clone();
+            s.held = *held;
+            if *held {
+                (s.paused, s.pos, s.dur) = (true, 0.0, None);
+            }
+        }
         s.volume = mpv
             .get_property("ao-volume")
             .or_else(|_| mpv.get_property("volume"))

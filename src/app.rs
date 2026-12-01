@@ -16,6 +16,7 @@ use self::transport::{STEP, Scrub, Volume, dock, now_playing};
 use self::widgets::Icon;
 use crate::channels::{self, Channel};
 use crate::library::Library;
+use crate::live::Live;
 use crate::media::{self, NowPlaying};
 use crate::player::{self, Command, Player};
 use crate::style::palette;
@@ -68,6 +69,12 @@ pub fn run() -> eframe::Result {
                 nav: Nav::default(),
                 pending_play: None,
                 player: Player::spawn(&[], move || ctx.request_repaint()),
+                live: if demo.is_some() {
+                    Live::fixed()
+                } else {
+                    let ctx = cc.egui_ctx.clone();
+                    Live::start(move || ctx.request_repaint())
+                },
                 media: {
                     let ctx = cc.egui_ctx.clone();
                     NowPlaying::start(media::app(), move || ctx.request_repaint())
@@ -126,6 +133,8 @@ struct App {
     /// A channel asked to play from the list, waiting on its tracks.
     pending_play: Option<ChannelRef>,
     player: Player,
+    /// Who's on air, and the broadcast being followed.
+    live: Live,
     /// Media keys in, and what's on out to the system's now-playing widget.
     media: NowPlaying,
     /// The last seek, until the widget has been told where it landed.
@@ -504,6 +513,12 @@ impl App {
         let before = (self.player.state.queue.clone(), self.player.state.index);
         if !self.demo {
             self.player.update();
+            self.live.poll_updates();
+            let slugs = self.live.on_air.iter().map(|o| o.slug.clone()).collect();
+            self.library.set_live(slugs);
+            if let Some(c) = self.live.sync(&self.player.state, Instant::now()) {
+                self.player.send(c);
+            }
         }
         let s = &self.player.state;
         if s.index.is_some() && (s.queue.clone(), s.index) != before && !self.searching_in_channel()
@@ -526,6 +541,17 @@ impl App {
 
     fn read_keyboard(&mut self, ctx: &egui::Context) {
         let typing = self.nav.typing();
+        // L tunes in to the open channel, or the one under the cursor, when it's live.
+        let live = match &self.nav.open_channel {
+            Some(o) => self.library.find(&o.slug),
+            None => self
+                .library
+                .channels()
+                .and_then(Result::ok)
+                .and_then(|l| l.get(self.channel_scroll.cursor)),
+        }
+        .filter(|c| c.live)
+        .map(|c| Action::PlayChannel(c.slug.clone(), c.name.clone()));
         let tabbed = ctx.memory(|m| m.focused()).is_some();
         ctx.input_mut(|i| {
             let mut key = |k, a| {
@@ -542,6 +568,9 @@ impl App {
                 key(Key::ArrowRight, Action::Send(Command::SeekBy(10.0)));
                 key(Key::Backspace, Action::Back);
                 key(Key::M, Action::ToggleMute);
+                if let Some(a) = live {
+                    key(Key::L, a);
+                }
             }
             if !self.nav.show_now_playing && !typing {
                 let target = self
@@ -793,6 +822,11 @@ impl App {
                     (s.queue, s.channel) = (Some(slug), name);
                     return;
                 }
+                if self.live.tune_in(&slug, &name) {
+                    self.pending_play = None;
+                    return;
+                }
+                self.live.leave();
                 self.library.request_tracks(&slug);
                 self.pending_play = Some(ChannelRef { slug, name });
             }
@@ -853,6 +887,20 @@ impl App {
                     self.shuffle(&slug, &name, filter);
                 }
             }
+            // Pausing a broadcast stops following it; playing again catches up. Off air, it plays the channel instead.
+            Action::Toggle if self.live.follow.is_some() => {
+                if self.live.off_air() {
+                    let f = self.live.follow.as_ref().unwrap();
+                    let a = Action::PlayChannel(f.slug.clone(), f.name.clone());
+                    self.live.leave();
+                    self.dispatch(ctx, a);
+                } else if self.live.listening() {
+                    self.live.set_listening(false);
+                    self.player.send(Command::Pause(true));
+                } else {
+                    self.live.set_listening(true);
+                }
+            }
             Action::Toggle => self.player.send(Command::Toggle),
             Action::Volume(by) => {
                 let from = self.volume.map_or(self.player.state.volume, |v| v.to);
@@ -883,6 +931,9 @@ impl App {
                 self.player.state.index = Some(i.max(0) as usize);
                 self.track_scroll.reveal = Some(Reveal::Glide);
             }
+            // The broadcaster decides what plays and where.
+            Action::Send(Command::Next | Command::Prev | Command::Seek(_) | Command::SeekBy(_))
+                if self.live.follow.is_some() => {}
             Action::Send(c) => {
                 if let Some(seek) = media::Seek::new(&self.player.state, &c) {
                     self.seek = Some(seek);
@@ -971,6 +1022,7 @@ impl App {
             return;
         }
         let pool = shown_tracks(list, filter.as_deref());
+        self.live.leave();
         self.player.send(Command::Play {
             queue: slug.to_string(),
             filter,
@@ -1019,6 +1071,7 @@ mod tests {
             },
             pending_play: None,
             player: Player::spawn(&[("ao", "null")], || {}),
+            live: Live::fixed(),
             media: NowPlaying::start(
                 media::App::new(&format!("radio4000.test_{}", std::process::id()), "test"),
                 || {},

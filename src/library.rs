@@ -6,6 +6,8 @@ use std::sync::{Arc, mpsc};
 
 pub struct Library {
     channels: Option<Result<Vec<Channel>, String>>,
+    /// Slugs on air, listed first.
+    live: Vec<String>,
     channel_rx: Option<mpsc::Receiver<Result<Vec<Channel>, String>>>,
     /// Every channel requested so far, including failures, so each is fetched only once.
     tracks: HashMap<String, Tracks>,
@@ -39,6 +41,7 @@ impl Library {
         });
         Self {
             channels: None,
+            live: Vec::new(),
             channel_rx: Some(rx),
             tracks: HashMap::new(),
             wake: Some(wake),
@@ -49,6 +52,7 @@ impl Library {
     pub fn fixed(channels: Vec<Channel>, tracks: HashMap<String, Vec<Track>>) -> Self {
         Self {
             channels: Some(Ok(channels)),
+            live: Vec::new(),
             channel_rx: None,
             tracks: tracks
                 .into_iter()
@@ -74,6 +78,7 @@ impl Library {
             // A failed refresh is no reason to throw away a list that works.
             if !(result.is_err() && matches!(self.channels, Some(Ok(_)))) {
                 self.channels = Some(result);
+                self.mark_live();
             }
         }
         for tracks in self.tracks.values_mut() {
@@ -84,6 +89,34 @@ impl Library {
                 tracks.rx = None;
             }
         }
+    }
+
+    /// Marks the channels on air and lists them first, the rest in latest-track order as fetched.
+    pub fn set_live(&mut self, slugs: Vec<String>) {
+        if slugs != self.live {
+            self.live = slugs;
+            self.mark_live();
+        }
+    }
+
+    fn mark_live(&mut self) {
+        let Some(Ok(list)) = &mut self.channels else {
+            return;
+        };
+        for c in list.iter_mut() {
+            c.live = self.live.contains(&c.slug);
+        }
+        list.sort_by(|a, b| {
+            b.live
+                .cmp(&a.live)
+                .then_with(|| {
+                    b.latest_track_at
+                        .is_some()
+                        .cmp(&a.latest_track_at.is_some())
+                })
+                .then_with(|| b.latest_track_at.cmp(&a.latest_track_at))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
     }
 
     /// Starts at most one request per slug, retaining both successful and failed results.
@@ -168,6 +201,7 @@ mod tests {
             created_at: None,
             latest_track_at: None,
             track_count: None,
+            live: false,
         }
     }
 
@@ -187,6 +221,35 @@ mod tests {
         assert_eq!(library.channels().unwrap().unwrap()[0].slug, "fresh");
         assert!(library.find("cached").is_none());
         assert_eq!(library.avatar("fresh"), Some("fresh-avatar"));
+    }
+
+    #[test]
+    fn live_channels_come_first_and_go_back_when_they_stop() {
+        let at = |slug: &str, date: Option<&str>| Channel {
+            latest_track_at: date.map(Into::into),
+            ..channel(slug)
+        };
+        let mut library = Library::fixed(
+            vec![
+                at("a", Some("2026-03")),
+                at("b", Some("2026-02")),
+                at("c", None),
+            ],
+            HashMap::new(),
+        );
+        let slugs = |l: &Library| -> Vec<String> {
+            l.channels()
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|c| c.slug.clone())
+                .collect()
+        };
+        library.set_live(vec!["c".into()]);
+        assert_eq!(slugs(&library), ["c", "a", "b"]);
+        assert!(library.find("c").unwrap().live && !library.find("a").unwrap().live);
+        library.set_live(Vec::new());
+        assert_eq!(slugs(&library), ["a", "b", "c"]);
     }
 
     #[test]
