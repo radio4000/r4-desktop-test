@@ -7,7 +7,7 @@ use crate::player::{self, Command};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::stream::MaybeTlsStream;
@@ -18,8 +18,13 @@ const HOST: &str = "oupgudlkspsmzkmeovlh.supabase.co";
 const LIST_EVERY: Duration = Duration::from_secs(15);
 /// A broadcaster rewrites its row every 15 to 20 seconds; one not rewritten for this long has gone without stopping.
 const STALE_ROW: Duration = Duration::from_secs(120);
-/// The broadcaster sends its state every 5 seconds; this long without any and it's off air.
+/// The broadcaster sends its state every 5 seconds; this long without any and it's off air,
+/// whatever the connection is doing.
 const SILENCE: Duration = Duration::from_secs(20);
+/// Without a fresh list of who's live for this long, the list shows nobody live.
+const UNLISTED: Duration = Duration::from_secs(45);
+/// Longest any one network step may take: a request, the websocket's handshake, a write.
+const NETWORK: Duration = Duration::from_secs(10);
 /// Phoenix drops a socket that doesn't beat within 60 seconds.
 const HEARTBEAT: Duration = Duration::from_secs(25);
 /// Further apart than this, the listener seeks to the broadcaster, as r4-svelte does.
@@ -45,6 +50,8 @@ pub struct Deck {
     at: Option<f64>,
     speed: f64,
     heard: Instant,
+    /// Which deck this is and how many there are, when the broadcaster has more than one.
+    pub of: Option<(usize, usize)>,
 }
 
 impl Deck {
@@ -84,10 +91,16 @@ pub struct Follow {
     pub slug: String,
     pub name: String,
     deck: Option<Deck>,
+    /// The broadcast ended, or went quiet for [`SILENCE`].
     off_air: bool,
+    /// The broadcaster stopped it.
+    ended: bool,
+    tuned: Instant,
     /// Paused by you: the deck keeps coming, the player doesn't follow it.
     pub listening: bool,
     shown: Option<Shown>,
+    /// The loaded track has caught up with the broadcaster and been let play.
+    joined: bool,
     last_seek: Option<Instant>,
 }
 
@@ -153,7 +166,6 @@ impl Live {
                 Heard::Deck(id, deck) => {
                     if let Some(f) = self.follow.as_mut().filter(|f| f.id == id) {
                         f.deck = Some(deck);
-                        f.off_air = false;
                     }
                 }
                 Heard::OffAir(id) => {
@@ -162,11 +174,21 @@ impl Live {
                     }
                     self.on_air.retain(|o| o.id != id);
                     if let Some(f) = self.follow.as_mut().filter(|f| f.id == id) {
-                        f.off_air = true;
+                        (f.ended, f.off_air) = (true, true);
                     }
                 }
             }
         }
+    }
+
+    /// Who the channel list shows live: not the one you're tuned in to once it's gone off air.
+    pub fn live_slugs(&self) -> Vec<String> {
+        let gone = self.follow.as_ref().filter(|f| f.off_air).map(|f| &f.id);
+        self.on_air
+            .iter()
+            .filter(|o| Some(&o.id) != gone)
+            .map(|o| o.slug.clone())
+            .collect()
     }
 
     pub fn find(&self, slug: &str) -> Option<&OnAir> {
@@ -185,16 +207,26 @@ impl Live {
             name: name.to_owned(),
             deck: None,
             off_air: false,
+            ended: false,
+            tuned: Instant::now(),
             listening: true,
             shown: None,
+            joined: false,
             last_seek: None,
         });
         true
     }
 
+    /// Stop following. One that went off air stays off the list until its broadcaster is heard again,
+    /// so playing it next shuffles its tracks rather than tuning in to silence.
     pub fn leave(&mut self) {
-        if self.follow.take().is_some() {
-            self.send(Ask::Leave);
+        let Some(f) = self.follow.take() else { return };
+        self.send(Ask::Leave);
+        if f.off_air {
+            if let Some(o) = self.on_air.iter().find(|o| o.id == f.id) {
+                self.ended.insert(f.id.clone(), o.since);
+            }
+            self.on_air.retain(|o| o.id != f.id);
         }
     }
 
@@ -214,15 +246,24 @@ impl Live {
         if let Some(f) = &mut self.follow {
             f.listening = on;
             f.last_seek = None;
+            // Back in step before the audio comes back.
+            f.joined = false;
         }
     }
 
     /// What the player should do to match the broadcast, if anything.
     pub fn sync(&mut self, s: &player::State, now: Instant) -> Option<Command> {
         let f = self.follow.as_mut()?;
+        // Off air a fixed time after the broadcaster was last heard, however the connection is doing.
+        let heard = f.deck.as_ref().map_or(f.tuned, |d| d.heard);
+        f.off_air = f.ended || now.saturating_duration_since(heard) > SILENCE;
         if !f.listening {
             return None;
         }
+        let name = match f.deck.as_ref().and_then(|d| d.of) {
+            Some((i, n)) => format!("{} · deck {i} of {n}", f.name),
+            None => f.name.clone(),
+        };
         let hold = |f: &mut Follow, title: String| {
             let shown = Some(Shown::Held(title.clone()));
             (f.shown != shown).then(|| {
@@ -230,7 +271,7 @@ impl Live {
                 f.shown = shown;
                 Command::Hold {
                     channel: f.slug.clone(),
-                    name: f.name.clone(),
+                    name: name.clone(),
                     title,
                 }
             })
@@ -251,20 +292,34 @@ impl Live {
         };
         if f.shown.as_ref() != Some(&Shown::Track(url.clone())) {
             f.shown = Some(Shown::Track(url.clone()));
-            f.last_seek = Some(now);
+            f.joined = false;
             log::info!("live: tune to {title} at {:.1}s", at.unwrap_or(0.0));
+            // Loaded paused, to be let play once it has caught up with the time loading took.
             return Some(Command::Live {
                 channel: f.slug.clone(),
-                name: f.name.clone(),
+                name,
                 url,
                 title,
                 start: at.unwrap_or(0.0),
-                paused: !deck.playing,
+                paused: true,
             });
         }
         // Loading, or a track mpv couldn't play: wait for the broadcaster's next one.
         if s.loading() || !s.live || s.held {
             return None;
+        }
+        if !f.joined {
+            f.joined = true;
+            f.last_seek = Some(now);
+            log::info!(
+                "live: join at {:.1}s, loaded at {:.1}s",
+                at.unwrap_or(s.pos),
+                s.pos
+            );
+            return Some(Command::Join {
+                at: at.unwrap_or(s.pos),
+                paused: !deck.playing,
+            });
         }
         if s.paused == deck.playing {
             log::info!("live: {}", if deck.playing { "play" } else { "pause" });
@@ -308,6 +363,7 @@ fn listen(
         wake();
     };
     let mut next_list = Instant::now();
+    let mut listed = Instant::now();
     let mut following: Option<String> = None;
     let mut socket: Option<Socket> = None;
     let mut retry_at = Instant::now();
@@ -334,8 +390,15 @@ fn listen(
                     let slugs: Vec<&str> = list.iter().map(|o| o.slug.as_str()).collect();
                     log::debug!("on air: {}", slugs.join(", "));
                     say(Heard::OnAir(list));
+                    listed = Instant::now();
                 }
-                Err(e) => log::warn!("could not load who's live: {e}"),
+                Err(e) => {
+                    log::warn!("could not load who's live: {e}");
+                    // Offline a while: nobody can be shown live on what we no longer know.
+                    if listed.elapsed() > UNLISTED {
+                        say(Heard::OnAir(Vec::new()));
+                    }
+                }
             }
             next_list = Instant::now() + LIST_EVERY;
         }
@@ -358,7 +421,7 @@ fn listen(
         let id = s.channel.clone();
         match s.read() {
             Ok(Some(Got::State(decks, seq))) => match pick(&decks) {
-                Some(d) => say(Heard::Deck(id, deck(d, seq, &mut tracks))),
+                Some((d, of)) => say(Heard::Deck(id, deck(d, of, seq, &mut tracks))),
                 None => say(Heard::Deck(
                     id,
                     Deck {
@@ -367,6 +430,7 @@ fn listen(
                         at: None,
                         speed: 1.0,
                         heard: Instant::now(),
+                        of: None,
                     },
                 )),
             },
@@ -377,11 +441,12 @@ fn listen(
                 socket = None;
             }
             Ok(None) => {
+                // A socket that hears nothing may be dead without saying so; try a fresh one.
+                // Off air is the window's call, timed from the broadcaster's last word.
                 if s.heard.elapsed() > SILENCE {
-                    log::info!("broadcast went silent");
-                    say(Heard::OffAir(id));
-                    following = None;
+                    log::info!("broadcast quiet, reconnecting");
                     socket = None;
+                    retry_at = Instant::now() + Duration::from_secs(3);
                 }
             }
             Err(e) => {
@@ -393,12 +458,21 @@ fn listen(
     }
 }
 
+/// Requests that give up after [`NETWORK`], so a stalled one can't hold up following.
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(NETWORK))
+        .build()
+        .into()
+}
+
 /// Channels on air whose broadcaster still rewrites its row.
 fn on_air() -> Result<Vec<OnAir>, String> {
     let url = format!(
         "https://{HOST}/rest/v1/broadcast?select=channel_id,track_played_at,channels(slug)"
     );
-    let body = ureq::get(&url)
+    let body = agent()
+        .get(&url)
         .header("apikey", ANON_KEY)
         .call()
         .map_err(|e| e.to_string())?
@@ -426,18 +500,22 @@ fn fresh_rows(rows: &Value, now: i64) -> Vec<OnAir> {
 }
 
 /// The deck a listener follows: the first one playing, else the first. The web app can broadcast several at once.
-fn pick(decks: &Value) -> Option<&Value> {
+/// With it, which deck that is and how many there are, when there's more than one.
+fn pick(decks: &Value) -> Option<(&Value, Option<(usize, usize)>)> {
     let decks = decks.as_array()?;
-    decks
+    let i = decks
         .iter()
-        .find(|d| d["is_playing"].as_bool() == Some(true))
-        .or(decks.first())
+        .position(|d| d["is_playing"].as_bool() == Some(true))
+        .unwrap_or(0);
+    let of = (decks.len() > 1).then_some((i + 1, decks.len()));
+    Some((decks.get(i)?, of))
 }
 
 /// One deck of a state message sent at `seq`, the broadcaster's clock in milliseconds.
-fn deck(d: &Value, seq: Option<i64>, tracks: &mut Tracks) -> Deck {
+fn deck(d: &Value, of: Option<(usize, usize)>, seq: Option<i64>, tracks: &mut Tracks) -> Deck {
     let heard = Instant::now();
     Deck {
+        of,
         track: tracks.get(d),
         playing: d["is_playing"].as_bool() == Some(true),
         at: position(d, seq.unwrap_or_else(now_ms)),
@@ -486,7 +564,8 @@ impl Tracks {
 
 fn lookup(id: &str) -> Result<Option<Track>, String> {
     let url = format!("https://{HOST}/rest/v1/tracks?select=title,url,provider");
-    let body = ureq::get(&url)
+    let body = agent()
+        .get(&url)
         .query("id", format!("eq.{id}"))
         .header("apikey", ANON_KEY)
         .call()
@@ -578,8 +657,18 @@ struct Socket {
 impl Socket {
     fn open(channel: &str) -> Result<Self, String> {
         let url = format!("wss://{HOST}/realtime/v1/websocket?apikey={ANON_KEY}&vsn=1.0.0");
-        let (mut ws, _) = tungstenite::connect(url).map_err(|e| e.to_string())?;
-        // Reads give up after a moment, so the thread can beat and take asks.
+        // Every step is bounded: connecting, each read and write of the handshake, and later writes.
+        let addr = (HOST, 443)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .next()
+            .ok_or("no address")?;
+        let tcp = TcpStream::connect_timeout(&addr, NETWORK).map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(NETWORK))
+            .and_then(|_| tcp.set_write_timeout(Some(NETWORK)))
+            .map_err(|e| e.to_string())?;
+        let (mut ws, _) = tungstenite::client_tls(url, tcp).map_err(|e| e.to_string())?;
+        // From now reads give up after a moment, so the thread can beat and take asks.
         let timeout = Some(Duration::from_millis(200));
         match ws.get_mut() {
             MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(timeout),
@@ -724,6 +813,7 @@ mod tests {
             at: Some(at),
             speed: 1.0,
             heard,
+            of: None,
         }
     }
 
@@ -750,9 +840,11 @@ mod tests {
     #[test]
     fn follows_the_first_playing_deck() {
         let decks = json!([{"index": 0, "is_playing": false}, {"index": 1, "is_playing": true}]);
-        assert_eq!(pick(&decks).unwrap()["index"], 1);
+        let (d, of) = pick(&decks).unwrap();
+        assert_eq!((&d["index"], of), (&json!(1), Some((2, 2))));
         let idle = json!([{"index": 0, "is_playing": false}, {"index": 1}]);
-        assert_eq!(pick(&idle).unwrap()["index"], 0);
+        assert_eq!(pick(&idle).unwrap().0["index"], 0);
+        assert_eq!(pick(&json!([{"index": 0}])).unwrap().1, None);
         assert!(pick(&json!([])).is_none());
     }
 
@@ -813,25 +905,38 @@ mod tests {
         live.follow.as_mut().unwrap().deck = Some(playing("u1", 30.0, true, t0));
         let now = t0 + Duration::from_secs(2);
         match live.sync(&s, now) {
-            Some(Command::Live { url, start, .. }) => {
+            Some(Command::Live {
+                url, start, paused, ..
+            }) => {
                 assert_eq!(url, "u1");
                 assert!((start - 32.0).abs() < 0.01);
+                assert!(paused, "silent until it has caught up");
             }
             _ => panic!("expected a live load"),
         }
-        // Loaded but 5 seconds behind, once mpv has had time to settle.
-        let later = now + SETTLE + Duration::from_secs(1);
+        // Loading took 2 seconds: it joins where the broadcaster is by then, playing.
+        let loaded = now + Duration::from_secs(2);
+        match live.sync(&state(true, true, 32.0), loaded) {
+            Some(Command::Join { at, paused }) => {
+                assert!((at - 34.0).abs() < 0.01);
+                assert!(!paused);
+            }
+            _ => panic!("expected a join"),
+        }
+        // Then 5 seconds behind, once mpv has had time to settle.
+        let later = loaded + SETTLE + Duration::from_secs(1);
         assert!(
             matches!(live.sync(&state(true, false, 31.0), later), Some(Command::Seek(at)) if at > 35.0)
         );
         // Close enough.
         let check = later + SETTLE * 2;
         let at = 30.0 + (check - t0).as_secs_f64();
+        live.follow.as_mut().unwrap().deck = Some(playing("u1", at, true, check));
         assert!(live.sync(&state(true, false, at - 1.0), check).is_none());
 
-        live.follow.as_mut().unwrap().deck = Some(playing("u1", 40.0, false, later));
+        live.follow.as_mut().unwrap().deck = Some(playing("u1", 40.0, false, check));
         assert!(matches!(
-            live.sync(&state(true, false, 40.0), later),
+            live.sync(&state(true, false, 40.0), check),
             Some(Command::Pause(true))
         ));
     }
@@ -868,12 +973,68 @@ mod tests {
         live.set_listening(false);
         assert!(live.sync(&state(true, true, 0.0), t0).is_none());
         assert!(!live.listening());
-        live.follow.as_mut().unwrap().off_air = true;
+        live.follow.as_mut().unwrap().ended = true;
         live.set_listening(true);
+        live.sync(&state(true, true, 0.0), t0);
         assert!(live.off_air());
+        // The Hold went out with the sync above; it isn't sent twice.
+        assert!(live.sync(&state(true, true, 0.0), t0).is_none());
         assert!(matches!(
-            live.sync(&state(true, true, 0.0), t0),
+            live.follow.as_ref().unwrap().shown,
+            Some(Shown::Held(ref t)) if t == "Off air"
+        ));
+    }
+
+    #[test]
+    fn off_air_once_the_broadcaster_is_quiet_however_the_socket_is() {
+        let t0 = Instant::now();
+        let mut live = following(Some(playing("u1", 0.0, true, t0)));
+        live.sync(&state(true, true, 0.0), t0);
+        live.sync(&state(true, true, 0.0), t0 + Duration::from_secs(2));
+        let quiet = t0 + SILENCE + Duration::from_secs(1);
+        assert!(matches!(
+            live.sync(&state(true, false, 21.0), quiet),
             Some(Command::Hold { title, .. }) if title == "Off air"
         ));
+        assert!(live.off_air() && !live.listening());
+        // Heard again: back on air, the track loaded afresh.
+        live.follow.as_mut().unwrap().deck = Some(playing("u2", 0.0, true, quiet));
+        assert!(matches!(
+            live.sync(&state(true, true, 0.0), quiet),
+            Some(Command::Live { .. })
+        ));
+        assert!(!live.off_air());
+        // Never heard at all after tuning in.
+        let mut silent = following(None);
+        let t = silent.follow.as_ref().unwrap().tuned;
+        silent.sync(&player::State::default(), t);
+        assert!(matches!(
+            silent.sync(&player::State::default(), t + SILENCE + Duration::from_secs(1)),
+            Some(Command::Hold { title, .. }) if title == "Off air"
+        ));
+    }
+
+    #[test]
+    fn a_second_deck_shows_in_the_name() {
+        let t0 = Instant::now();
+        let mut live = following(Some(Deck {
+            of: Some((2, 3)),
+            ..playing("u1", 0.0, true, t0)
+        }));
+        assert!(matches!(
+            live.sync(&state(true, true, 0.0), t0),
+            Some(Command::Live { name, .. }) if name == "A · deck 2 of 3"
+        ));
+    }
+
+    #[test]
+    fn leaving_off_air_keeps_it_off_the_list() {
+        let t0 = Instant::now();
+        let mut live = following(None);
+        live.follow.as_mut().unwrap().ended = true;
+        live.sync(&player::State::default(), t0);
+        live.leave();
+        assert!(live.find("a").is_none());
+        assert!(!live.tune_in("a", "A"));
     }
 }
