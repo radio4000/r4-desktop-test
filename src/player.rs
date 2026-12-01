@@ -93,6 +93,11 @@ pub enum Command {
     },
     Toggle,
     Pause(bool),
+    /// Once a broadcast's track has loaded paused: jump to the broadcaster's spot, then let audio through.
+    Join {
+        at: f64,
+        paused: bool,
+    },
     Next,
     Prev,
     /// To this many seconds into the track.
@@ -346,6 +351,14 @@ impl Engine {
                 let _ = mpv.command("cycle", &["pause"]);
             }
             Command::Pause(paused) => {
+                let _ = mpv.set_property("pause", paused);
+            }
+            Command::Join { at, paused } => {
+                let pos: f64 = mpv.get_property("time-pos").unwrap_or(0.0);
+                // A small step isn't worth refetching the stream for.
+                if (pos - at).abs() > 0.5 {
+                    let _ = mpv.command("seek", &[&at.to_string(), "absolute"]);
+                }
                 let _ = mpv.set_property("pause", paused);
             }
             Command::Next => {

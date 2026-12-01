@@ -75,6 +75,7 @@ pub fn run() -> eframe::Result {
                     let ctx = cc.egui_ctx.clone();
                     Live::start(move || ctx.request_repaint())
                 },
+                seen_track: (None, None),
                 media: {
                     let ctx = cc.egui_ctx.clone();
                     NowPlaying::start(media::app(), move || ctx.request_repaint())
@@ -135,6 +136,8 @@ struct App {
     player: Player,
     /// Who's on air, and the broadcast being followed.
     live: Live,
+    /// The channel and track playing as of the last frame, to glide the list to a new one.
+    seen_track: (Option<String>, Option<usize>),
     /// Media keys in, and what's on out to the system's now-playing widget.
     media: NowPlaying,
     /// The last seek, until the widget has been told where it landed.
@@ -193,6 +196,19 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.memory.remember(ctx);
         self.summons.answer(ctx);
+        // Here rather than in `ui`, so a broadcast is followed with the window minimized too.
+        if !self.demo {
+            self.player.update();
+            self.live.poll_updates();
+            if let Some(c) = self.live.sync(&self.player.state, Instant::now()) {
+                self.player.send(c);
+            }
+            self.library.set_live(self.live.live_slugs());
+            // A broadcast going quiet is noticed even when nothing else wakes the app.
+            if self.live.follow.is_some() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -510,21 +526,12 @@ impl App {
                 Some(_) => self.shuffle(&p.slug, &p.name, None),
             }
         }
-        let before = (self.player.state.queue.clone(), self.player.state.index);
-        if !self.demo {
-            self.player.update();
-            self.live.poll_updates();
-            let slugs = self.live.on_air.iter().map(|o| o.slug.clone()).collect();
-            self.library.set_live(slugs);
-            if let Some(c) = self.live.sync(&self.player.state, Instant::now()) {
-                self.player.send(c);
-            }
-        }
         let s = &self.player.state;
-        if s.index.is_some() && (s.queue.clone(), s.index) != before && !self.searching_in_channel()
-        {
+        let now = (s.queue.clone(), s.index);
+        if s.index.is_some() && now != self.seen_track && !self.searching_in_channel() {
             self.track_scroll.reveal = Some(Reveal::Glide);
         }
+        self.seen_track = now;
         // Let go of a finished scrub once mpv reports the new spot, or gives up on it.
         if let Some(sc) = &self.scrub
             && !sc.dragging
@@ -1072,6 +1079,7 @@ mod tests {
             pending_play: None,
             player: Player::spawn(&[("ao", "null")], || {}),
             live: Live::fixed(),
+            seen_track: (None, None),
             media: NowPlaying::start(
                 media::App::new(&format!("radio4000.test_{}", std::process::id()), "test"),
                 || {},
@@ -1107,6 +1115,7 @@ mod tests {
         while app.player.state.volume != 42.0 {
             assert!(start.elapsed().as_secs() < 10, "the player never answered");
             std::thread::sleep(Duration::from_millis(10));
+            app.player.update();
             app.poll_updates();
         }
         assert_eq!(
